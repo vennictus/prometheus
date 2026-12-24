@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -155,7 +156,10 @@ func (a *appenderV2) AppendExemplars(ref storage.SeriesRef, ls labels.Labels, ex
 	return storage.SeriesRef(s.ref), a.appendExemplars(s, exemplars)
 }
 
-var _ storage.ExemplarAppenderV2 = &appenderV2{}
+var (
+	_ storage.ExemplarAppenderV2 = &appenderV2{}
+	_ storage.GetRef             = &appenderV2{}
+)
 
 func (a *appenderV2) Commit() error {
 	defer a.appenderV2Pool.Put(a)
@@ -207,14 +211,16 @@ func (a *appenderV2) appendExemplars(s *memSeries, exemplar []exemplar.Exemplar)
 func (a *appenderV2) bestEffortAppendSTZeroSample(s *memSeries, ls labels.Labels, lastTS, st, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) {
 	// NOTE: Use lset instead of s.lset to avoid locking memSeries. Using s.ref is acceptable without locking.
 	if st >= t {
-		a.logger.Debug("Error when appending ST", "series", ls.String(), "st", st, "t", t, "err", storage.ErrSTNewerThanSample)
+		a.logSTZeroSampleError(ls, st, t, storage.ErrSTNewerThanSample)
 		return
 	}
 	if st <= lastTS {
-		a.logger.Debug("Error when appending ST", "series", ls.String(), "st", st, "t", t, "err", storage.ErrOutOfOrderST)
+		a.logSTZeroSampleError(ls, st, t, storage.ErrOutOfOrderST)
 		return
 	}
 
+	// The zero sample's start timestamp is st too, matching the samples that follow,
+	// so storage receiving them doesn't see a start timestamp change.
 	switch {
 	case fh != nil:
 		zeroFloatHistogram := &histogram.FloatHistogram{
@@ -225,7 +231,7 @@ func (a *appenderV2) bestEffortAppendSTZeroSample(s *memSeries, ls labels.Labels
 			ZeroThreshold: fh.ZeroThreshold,
 			CustomValues:  fh.CustomValues,
 		}
-		a.pendingFloatHistograms = append(a.pendingFloatHistograms, record.RefFloatHistogramSample{Ref: s.ref, T: st, FH: zeroFloatHistogram})
+		a.pendingFloatHistograms = append(a.pendingFloatHistograms, record.RefFloatHistogramSample{Ref: s.ref, ST: st, T: st, FH: zeroFloatHistogram})
 		a.floatHistogramSeries = append(a.floatHistogramSeries, s)
 		a.metrics.totalAppendedSamples.WithLabelValues(sampleMetricTypeHistogram).Inc()
 	case h != nil:
@@ -237,12 +243,22 @@ func (a *appenderV2) bestEffortAppendSTZeroSample(s *memSeries, ls labels.Labels
 			ZeroThreshold: h.ZeroThreshold,
 			CustomValues:  h.CustomValues,
 		}
-		a.pendingHistograms = append(a.pendingHistograms, record.RefHistogramSample{Ref: s.ref, T: st, H: zeroHistogram})
+		a.pendingHistograms = append(a.pendingHistograms, record.RefHistogramSample{Ref: s.ref, ST: st, T: st, H: zeroHistogram})
 		a.histogramSeries = append(a.histogramSeries, s)
 		a.metrics.totalAppendedSamples.WithLabelValues(sampleMetricTypeHistogram).Inc()
 	default:
-		a.pendingSamples = append(a.pendingSamples, record.RefSample{Ref: s.ref, T: st, V: 0})
+		a.pendingSamples = append(a.pendingSamples, record.RefSample{Ref: s.ref, ST: st, T: st, V: 0})
 		a.sampleSeries = append(a.sampleSeries, s)
 		a.metrics.totalAppendedSamples.WithLabelValues(sampleMetricTypeFloat).Inc()
 	}
+}
+
+// logSTZeroSampleError logs at debug level why no zero sample was appended for st.
+// It checks the level first, since it runs for every sample of long-running
+// counters and building the log arguments allocates.
+func (a *appenderV2) logSTZeroSampleError(ls labels.Labels, st, t int64, err error) {
+	if !a.logger.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	a.logger.Debug("Error when appending ST", "series", ls.String(), "st", st, "t", t, "err", err)
 }

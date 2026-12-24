@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	client_testutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -332,6 +334,94 @@ func TestCorruptAndCarryOn(t *testing.T) {
 		require.NoError(t, reader.Err())
 		sr.Close()
 	}
+}
+
+// TestRepair_KilledWhileDeleting checks that the WAL can still be opened after
+// a process is killed while Repair is deleting segments.
+func TestRepair_KilledWhileDeleting(t *testing.T) {
+	// The test runs itself again as a child process, which gets killed.
+	if dir := os.Getenv("TEST_REPAIR_DIR"); dir != "" {
+		w, err := New(nil, nil, dir, compression.None)
+		require.NoError(t, err)
+		sr, err := NewSegmentsReader(dir)
+		require.NoError(t, err)
+		r := NewReader(sr)
+		for r.Next() {
+		}
+		require.NoError(t, sr.Close())
+		require.NoError(t, w.Repair(r.Err()))
+		require.NoError(t, w.Close())
+		return
+	}
+
+	const segments = 200
+	dir := t.TempDir()
+	w, err := NewSize(nil, nil, dir, pageSize, compression.None)
+	require.NoError(t, err)
+	for range segments {
+		require.NoError(t, w.Log(make([]byte, pageSize/2+1)))
+	}
+	require.NoError(t, w.Close())
+	// Corrupt the first segment.
+	require.NoError(t, os.WriteFile(SegmentName(dir, 0), bytes.Repeat([]byte{0xff}, pageSize), 0o666))
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "TEST_REPAIR_DIR="+dir)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	require.NoError(t, cmd.Start())
+	require.Eventually(t, func() bool {
+		files, err := os.ReadDir(dir)
+		return err == nil && len(files) < segments
+	}, 30*time.Second, time.Millisecond)
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+
+	w, err = NewSize(nil, nil, dir, pageSize, compression.None)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+}
+
+// TestRepair_KilledWhileRewriting checks that no intact records are lost after
+// a process is killed while Repair is rewriting the corrupted segment.
+func TestRepair_KilledWhileRewriting(t *testing.T) {
+	const records = 1000
+	dir := t.TempDir()
+	w, err := New(nil, nil, dir, compression.None)
+	require.NoError(t, err)
+	for range records {
+		require.NoError(t, w.Log(make([]byte, pageSize)))
+	}
+	require.NoError(t, w.Close())
+	// Add a corrupted page after the intact records.
+	f, err := os.OpenFile(SegmentName(dir, 0), os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.Write(bytes.Repeat([]byte{0xff}, pageSize))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	before, err := os.Stat(SegmentName(dir, 0))
+	require.NoError(t, err)
+
+	// The child process of TestRepair_KilledWhileDeleting runs Repair.
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRepair_KilledWhileDeleting$")
+	cmd.Env = append(os.Environ(), "TEST_REPAIR_DIR="+dir)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	require.NoError(t, cmd.Start())
+	require.Eventually(t, func() bool {
+		after, err := os.Stat(SegmentName(dir, 0))
+		_, tmpErr := os.Stat(SegmentName(dir, 0) + ".repair.tmp")
+		return err != nil || tmpErr == nil || after.Size() != before.Size()
+	}, 30*time.Second, time.Millisecond)
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+
+	sr, err := NewSegmentsReader(dir)
+	require.NoError(t, err)
+	defer sr.Close()
+	r, n := NewReader(sr), 0
+	for r.Next() {
+		n++
+	}
+	require.Equal(t, records, n)
 }
 
 // TestClose ensures that calling Close more than once doesn't panic and doesn't block.

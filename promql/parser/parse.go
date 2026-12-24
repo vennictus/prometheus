@@ -43,6 +43,10 @@ var parserPool = sync.Pool{
 
 // Options holds the configuration for the PromQL parser.
 type Options struct {
+	// EnableUnquotedUTF8Names allows the printer to emit unquoted Unicode letters and dots in names.
+	// Parsing accepts these names regardless of this option.
+	EnableUnquotedUTF8Names bool
+
 	EnableExperimentalFunctions bool
 	EnableBinopFillModifiers    bool
 	// Functions is the set of functions the parser accepts, keyed by name.
@@ -446,6 +450,7 @@ func (p *parser) InjectItem(typ ItemType) {
 
 func (p *parser) newBinaryExpression(lhs Node, op Item, modifiers, rhs Node) *BinaryExpr {
 	ret := modifiers.(*BinaryExpr)
+	ret.unquotedUTF8Names = p.options.EnableUnquotedUTF8Names
 
 	ret.LHS = lhs.(Expr)
 	ret.RHS = rhs.(Expr)
@@ -459,7 +464,8 @@ func (p *parser) newBinaryExpression(lhs Node, op Item, modifiers, rhs Node) *Bi
 	return ret
 }
 
-func (*parser) assembleVectorSelector(vs *VectorSelector) {
+func (p *parser) assembleVectorSelector(vs *VectorSelector) {
+	vs.unquotedUTF8Names = p.options.EnableUnquotedUTF8Names
 	// If the metric name was set outside the braces, add a matcher for it.
 	// If the metric name was inside the braces we don't need to do anything.
 	if vs.Name != "" {
@@ -473,6 +479,7 @@ func (*parser) assembleVectorSelector(vs *VectorSelector) {
 
 func (p *parser) newAggregateExpr(op Item, modifier, args Node, overread bool) (ret *AggregateExpr) {
 	ret = modifier.(*AggregateExpr)
+	ret.unquotedUTF8Names = p.options.EnableUnquotedUTF8Names
 	arguments := args.(Expressions)
 
 	ret.PosRange = posrange.PositionRange{
@@ -1219,6 +1226,23 @@ func (p *parser) getAtModifierVars(e Node) (**int64, *ItemType, *posrange.Pos, b
 // overflow a time.Duration (int64 nanoseconds).
 func durationLiteralOutOfRange(val float64) bool {
 	return val > 1<<63/1e9 || val < -(1<<63)/1e9
+}
+
+// durationLiteralMsOutOfRange reports whether val, interpreted as seconds and
+// rounded to whole milliseconds, would overflow a time.Duration.
+func durationLiteralMsOutOfRange(val float64) bool {
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		return true
+	}
+	milliseconds := math.Round(val * 1000)
+	return milliseconds > float64(math.MaxInt64/int64(time.Millisecond)) || milliseconds < -float64(math.MaxInt64/int64(time.Millisecond))
+}
+
+// durationLiteralToDuration converts a duration literal in seconds to a
+// time.Duration rounded to whole milliseconds, matching duration expression
+// evaluation in promql/durations.go.
+func durationLiteralToDuration(val float64) time.Duration {
+	return time.Duration(math.Round(val*1000)) * time.Millisecond
 }
 
 // wrapParenDurationExpr marks a duration expression as parenthesised so

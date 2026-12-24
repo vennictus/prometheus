@@ -347,6 +347,7 @@ func Open(l *slog.Logger, reg prometheus.Registerer, rs *remote.Storage, dir str
 				pendingFloatHistograms: make([]record.RefFloatHistogramSample, 0, 100),
 				pendingExamplars:       make([]record.RefExemplar, 0, 10),
 				pendingMetadata:        make([]record.RefMetadata, 0, 100),
+				sampleSeries:           make([]*memSeries, 0, 100),
 				metadataSeries:         make([]*memSeries, 0, 100),
 			},
 		}
@@ -361,6 +362,7 @@ func Open(l *slog.Logger, reg prometheus.Registerer, rs *remote.Storage, dir str
 				pendingFloatHistograms: make([]record.RefFloatHistogramSample, 0, 100),
 				pendingExamplars:       make([]record.RefExemplar, 0, 10),
 				pendingMetadata:        make([]record.RefMetadata, 0, 100),
+				sampleSeries:           make([]*memSeries, 0, 100),
 				metadataSeries:         make([]*memSeries, 0, 100),
 			},
 		}
@@ -509,7 +511,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				series := db.walReplaySeriesPool.Get()[:0]
 				series, err = dec.Series(rec, series)
 				if err != nil {
-					errCh <- &wlog.CorruptionErr{
+					errCh <- &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode series: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -521,7 +523,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				samples := db.walReplaySamplesPool.Get()[:0]
 				samples, err = dec.Samples(rec, samples)
 				if err != nil {
-					errCh <- &wlog.CorruptionErr{
+					errCh <- &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode samples: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -533,7 +535,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				histograms := db.walReplayHistogramsPool.Get()[:0]
 				histograms, err = dec.HistogramSamples(rec, histograms)
 				if err != nil {
-					errCh <- &wlog.CorruptionErr{
+					errCh <- &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode histogram samples: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -545,7 +547,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				floatHistograms := db.walReplayFloatHistogramsPool.Get()[:0]
 				floatHistograms, err = dec.FloatHistogramSamples(rec, floatHistograms)
 				if err != nil {
-					errCh <- &wlog.CorruptionErr{
+					errCh <- &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode float histogram samples: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -557,7 +559,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				meta := db.walReplayMetadataPool.Get()[:0]
 				meta, err = dec.Metadata(rec, meta)
 				if err != nil {
-					errCh <- &wlog.CorruptionErr{
+					errCh <- &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode metadata: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -844,7 +846,7 @@ func (db *DB) truncate(mint int64) error {
 
 	if err != nil {
 		db.metrics.checkpointCreationFail.Inc()
-		if _, ok := errors.AsType[*wlog.CorruptionErr](err); ok {
+		if _, ok := errors.AsType[*wlog.WLCorruptionErr](err); ok {
 			db.metrics.walCorruptionsTotal.Inc()
 		}
 		return fmt.Errorf("create checkpoint: %w", err)
@@ -925,11 +927,12 @@ func (db *DB) Appender(context.Context) storage.Appender {
 
 // Close implements the Storage interface.
 func (db *DB) Close() error {
-	db.mtx.Lock()
-	defer db.mtx.Unlock()
-
+	// Stop the truncate loop before taking db.mtx, since truncate needs it.
 	close(db.stopc)
 	<-db.donec
+
+	db.mtx.Lock()
+	defer db.mtx.Unlock()
 
 	db.metrics.Unregister()
 
@@ -967,6 +970,23 @@ type appender struct {
 	appenderBase
 
 	hints *storage.AppendOptions
+}
+
+var _ storage.GetRef = &appender{}
+
+// GetRef implements storage.GetRef.
+func (a *appenderBase) GetRef(lset labels.Labels, hash uint64) (storage.SeriesRef, labels.Labels) {
+	s := a.series.GetByHash(hash, lset)
+	if s == nil {
+		return 0, labels.EmptyLabels()
+	}
+	return storage.SeriesRef(s.ref), s.lset
+}
+
+// ImmutableGetRefLabels reports that series labels in the agent DB are never
+// replaced after creation, as agent DB never rebuilds symbol tables.
+func (*appenderBase) ImmutableGetRefLabels() bool {
+	return true
 }
 
 func (a *appender) SetOptions(opts *storage.AppendOptions) {
@@ -1290,12 +1310,18 @@ func (a *appender) AppendSTZeroSample(ref storage.SeriesRef, l labels.Labels, t,
 
 // Commit submits the collected samples and purges the batch.
 func (a *appender) Commit() error {
-	defer a.appenderPool.Put(a)
+	defer func() {
+		a.hints = nil
+		a.appenderPool.Put(a)
+	}()
 	return a.commit()
 }
 
 func (a *appender) Rollback() error {
-	defer a.appenderPool.Put(a)
+	defer func() {
+		a.hints = nil
+		a.appenderPool.Put(a)
+	}()
 	return a.rollback()
 }
 
@@ -1426,17 +1452,28 @@ func (a *appenderBase) log() error {
 	return nil
 }
 
-// clearData clears all pending data.
+// clearData clears all pending data before the appender is returned to its sync.Pool.
+// NOTE: Go's clear built-in only zeroes up to len(s); elements in s[len(s):cap(s)]
+// are already zero because pending slices are only ever grown via append and
+// cleared here before reslicing to [:0].
 func (a *appenderBase) clearData() {
+	clear(a.pendingSeries)
 	a.pendingSeries = a.pendingSeries[:0]
+	// RefSample has only scalar fields, so skip zeroing its elements.
 	a.pendingSamples = a.pendingSamples[:0]
+	clear(a.pendingHistograms)
 	a.pendingHistograms = a.pendingHistograms[:0]
+	clear(a.pendingFloatHistograms)
 	a.pendingFloatHistograms = a.pendingFloatHistograms[:0]
+	clear(a.pendingExamplars)
 	a.pendingExamplars = a.pendingExamplars[:0]
 	clear(a.pendingMetadata)
 	a.pendingMetadata = a.pendingMetadata[:0]
+	clear(a.sampleSeries)
 	a.sampleSeries = a.sampleSeries[:0]
+	clear(a.histogramSeries)
 	a.histogramSeries = a.histogramSeries[:0]
+	clear(a.floatHistogramSeries)
 	a.floatHistogramSeries = a.floatHistogramSeries[:0]
 	clear(a.metadataSeries)
 	a.metadataSeries = a.metadataSeries[:0]
