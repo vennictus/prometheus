@@ -440,66 +440,67 @@ func (w *WL) Repair(origErr error) error {
 		}
 	}
 	// Regardless of the corruption offset, no record reaches into the previous segment.
-	// So we can safely repair the WAL by removing the segment and re-inserting all
+	// So we can safely repair the WAL by replacing the segment with a copy of
 	// its records up to the corruption.
 	w.logger.Warn("Rewrite corrupted segment", "segment", cerr.Segment)
 
 	fn := SegmentName(w.Dir(), cerr.Segment)
-	tmpfn := fn + ".repair"
+	tmpfn := fn + ".repair.tmp"
 
-	if err := fileutil.Rename(fn, tmpfn); err != nil {
-		return err
-	}
-	// Create a clean segment and make it the active one.
-	s, err := CreateSegment(w.Dir(), cerr.Segment)
-	if err != nil {
-		return err
-	}
-	if err := w.setSegment(s); err != nil {
-		return err
-	}
-
-	f, err := os.Open(tmpfn)
+	f, err := os.Open(fn)
 	if err != nil {
 		return fmt.Errorf("open segment: %w", err)
 	}
 	defer f.Close()
 
 	r := NewReader(bufio.NewReader(f))
+	var end int64 // End of the last intact record.
 
 	for r.Next() {
 		// Add records only up to the where the error was.
 		if r.Offset() >= cerr.Offset {
 			break
 		}
-		if err := w.Log(r.Record()); err != nil {
-			return fmt.Errorf("insert record: %w", err)
-		}
+		end = r.Offset()
 	}
 	// We expect an error here from r.Err(), so nothing to handle.
 
+	// Replace the corrupted segment only once the copy is complete, so that
+	// stopping halfway does not lose the intact records.
+	tmp, err := os.Create(tmpfn)
+	if err != nil {
+		return fmt.Errorf("create repaired segment: %w", err)
+	}
+	defer os.Remove(tmpfn)
+	defer tmp.Close()
+	if _, err := io.CopyN(tmp, io.NewSectionReader(f, 0, end), end); err != nil {
+		return fmt.Errorf("copy intact records: %w", err)
+	}
 	// We need to pad to the end of the last page in the repaired segment
-	if err := w.flushPage(true); err != nil {
-		return fmt.Errorf("flush page in repair: %w", err)
+	if err := tmp.Truncate((end/pageSize + 1) * pageSize); err != nil {
+		return fmt.Errorf("pad repaired segment: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("sync repaired segment: %w", err)
 	}
 
 	// We explicitly close even when there is a defer for Windows to be
-	// able to delete it. The defer is in place to close it in-case there
+	// able to replace it. The defer is in place to close it in-case there
 	// are errors above.
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close corrupted file: %w", err)
 	}
-	if err := os.Remove(tmpfn); err != nil {
-		return fmt.Errorf("delete corrupted segment: %w", err)
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close repaired segment: %w", err)
 	}
-
-	// Explicitly close the segment we just repaired to avoid issues with Windows.
-	s.Close()
+	if err := fileutil.Rename(tmpfn, fn); err != nil {
+		return fmt.Errorf("replace corrupted segment: %w", err)
+	}
 
 	// We always want to start writing to a new Segment rather than an existing
 	// Segment, which is handled by NewSize, but earlier in Repair we're deleting
 	// all segments that come after the corrupted Segment. Recreate a new Segment here.
-	s, err = CreateSegment(w.Dir(), cerr.Segment+1)
+	s, err := CreateSegment(w.Dir(), cerr.Segment+1)
 	if err != nil {
 		return err
 	}
